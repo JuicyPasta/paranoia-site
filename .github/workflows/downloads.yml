@@ -3,6 +3,7 @@ name: downloads
 # The files people get from https://paranoia.coach, tried on computers that have never seen them: a clean Windows and
 # a clean Mac. Each takes the file the way the website's button does, holds it against its list here, installs it, and
 # asks the app to check itself: it starts in a folder of its own, shows nothing, sends nothing, and quits.
+# (curl goes under its own name, which the website doesn't count as a person downloading.)
 #
 # After every release (gh workflow run downloads.yml -R JuicyPasta/paranoia-site), and every Monday, since a download
 # that stopped working says nothing to anyone.
@@ -28,7 +29,7 @@ jobs:
       - name: Download it, and hold it against its list
         shell: pwsh
         run: |
-          curl.exe -fsSL --retry 3 -A paranoia-check -o Paranoia-Setup.exe "$env:SITE/windows"
+          curl.exe -fsSL --retry 3 -o Paranoia-Setup.exe "$env:SITE/windows"
           if ($LASTEXITCODE) { throw "The website's Windows download doesn't work (curl $LASTEXITCODE)." }
           curl.exe -fsSL --retry 3 -o latest.yml "$env:LISTS/latest.yml"
           if ($LASTEXITCODE) { throw "The list of the newest Windows version isn't there (curl $LASTEXITCODE)." }
@@ -63,7 +64,7 @@ jobs:
     steps:
       - name: Download it, and hold it against its list
         run: |
-          curl -fsSL --retry 3 -A paranoia-check -o Paranoia.dmg "$SITE/mac" || { echo "::error::The website's Mac download doesn't work."; exit 1; }
+          curl -fsSL --retry 3 -o Paranoia.dmg "$SITE/mac" || { echo "::error::The website's Mac download doesn't work."; exit 1; }
           curl -fsSL --retry 3 -o latest-mac.yml "$LISTS/latest-mac.yml" || { echo "::error::The list of the newest Mac version isn't there."; exit 1; }
           version="$(sed -n 's/^version: //p' latest-mac.yml)"
           file="$(openssl dgst -sha512 -binary Paranoia.dmg | base64)"
