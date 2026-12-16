@@ -1,0 +1,110 @@
+name: downloads
+
+# The files people get from https://paranoia.coach, tried on computers that have never seen them: a clean Windows and
+# a clean Mac. Each takes the file the way the website's button does, holds it against its list here, installs it, and
+# asks the app to check itself: it starts in a folder of its own, shows nothing, sends nothing, and quits.
+# (curl goes under its own name, which the website doesn't count as a person downloading.)
+#
+# After every release (gh workflow run downloads.yml -R JuicyPasta/paranoia-site), and every Monday, since a download
+# that stopped working says nothing to anyone.
+on:
+  schedule:
+    - cron: "23 14 * * 1"
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/downloads.yml]
+
+permissions:
+  contents: read
+
+env:
+  SITE: https://paranoia.coach/api/v1/download
+  LISTS: https://github.com/JuicyPasta/paranoia-site/releases/latest/download
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download it, and hold it against its list
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o Paranoia-Setup.exe "$env:SITE/windows"
+          if ($LASTEXITCODE) { throw "The website's Windows download doesn't work (curl $LASTEXITCODE)." }
+          curl.exe -fsSL --retry 3 -o latest.yml "$env:LISTS/latest.yml"
+          if ($LASTEXITCODE) { throw "The list of the newest Windows version isn't there (curl $LASTEXITCODE)." }
+          $list = Get-Content latest.yml -Raw
+          $version = [regex]::Match($list, '(?m)^version: (\S+)').Groups[1].Value
+          $listed = [regex]::Match($list, '(?m)^sha512: (\S+)').Groups[1].Value
+          $file = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes("$PWD\Paranoia-Setup.exe")))
+          if (-not $version -or $file -ne $listed) { throw "The file people get is not the one listed as $version." }
+          "Paranoia $version, {0:n0} bytes, is the one listed." -f (Get-Item Paranoia-Setup.exe).Length
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: Install it
+        shell: pwsh
+        run: |
+          $p = Start-Process .\Paranoia-Setup.exe -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer ended with $($p.ExitCode)." }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe")) { throw "It isn't installed." }
+      - name: The app checks itself
+        shell: pwsh
+        run: |
+          $own = Join-Path $env:RUNNER_TEMP "own"
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe" -ArgumentList "--smoke", "--user-data-dir=$own" -Wait -PassThru
+          $said = Join-Path $own "smoke.json"
+          if (-not (Test-Path $said)) { throw "It said nothing (exit code $($p.ExitCode))." }
+          $j = Get-Content $said -Raw | ConvertFrom-Json
+          if (-not $j.ok) { throw "It says it doesn't work: $($j.errors -join '; ')" }
+          if ($j.version -ne $env:VERSION) { throw "It runs as $($j.version), not $env:VERSION." }
+          "Paranoia $($j.version) is installed and works."
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Download it, and hold it against its list
+        run: |
+          curl -fsSL --retry 3 -o Paranoia.dmg "$SITE/mac" || { echo "::error::The website's Mac download doesn't work."; exit 1; }
+          curl -fsSL --retry 3 -o latest-mac.yml "$LISTS/latest-mac.yml" || { echo "::error::The list of the newest Mac version isn't there."; exit 1; }
+          version="$(sed -n 's/^version: //p' latest-mac.yml)"
+          file="$(openssl dgst -sha512 -binary Paranoia.dmg | base64)"
+          grep -qF "sha512: $file" latest-mac.yml || { echo "::error::The file people get is not the one listed as $version."; exit 1; }
+          echo "Paranoia $version, $(stat -f %z Paranoia.dmg) bytes, is the one listed."
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: macOS lets it in, marked as a download the way a browser marks it
+        run: |
+          xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" Paranoia.dmg
+          spctl --assess --type open --context context:primary-signature --verbose Paranoia.dmg
+          volume="$(hdiutil attach -nobrowse -readonly Paranoia.dmg | sed -n 's|.*\(/Volumes/.*\)|\1|p' | tail -1)"
+          ditto "$volume/Paranoia.app" /Applications/Paranoia.app
+          hdiutil detach -quiet "$volume"
+          xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)" /Applications/Paranoia.app
+          spctl --assess --type execute --verbose /Applications/Paranoia.app
+          codesign --verify --deep --strict /Applications/Paranoia.app
+      - name: The app checks itself
+        run: |
+          own="$RUNNER_TEMP/own"
+          /Applications/Paranoia.app/Contents/MacOS/Paranoia --smoke --user-data-dir="$own" > /dev/null 2>&1 || true
+          python3 - "$own/smoke.json" "$VERSION" <<'PY'
+          import json, sys
+          try:
+              said = json.load(open(sys.argv[1]))
+          except FileNotFoundError:
+              sys.exit("It said nothing.")
+          if not said["ok"]:
+              sys.exit("It says it doesn't work: " + "; ".join(said["errors"]))
+          if said["version"] != sys.argv[2]:
+              sys.exit(f"It runs as {said['version']}, not {sys.argv[2]}.")
+          print(f"Paranoia {said['version']} is installed and works.")
+          PY
+
+  # GitHub turns a schedule off after 60 days without a commit; enabling the workflow again resets that
+  keep:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/downloads.yml/enable"
