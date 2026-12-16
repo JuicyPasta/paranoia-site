@@ -1,8 +1,8 @@
 # paranoia-site
 
-What serves [paranoia.ottoapp.dev](https://paranoia.ottoapp.dev/), and where the app's installer is: the newest one is always [Paranoia-Setup.exe](https://github.com/JuicyPasta/paranoia-site/releases/latest/download/Paranoia-Setup.exe).
+Where Paranoia's installers are. The newest ones are always [Paranoia-Setup.exe](https://github.com/JuicyPasta/paranoia-site/releases/latest/download/Paranoia-Setup.exe) for Windows and [Paranoia.dmg](https://github.com/JuicyPasta/paranoia-site/releases/latest/download/Paranoia.dmg) for a Mac with Apple silicon. Paranoia's website is [paranoia.coach](https://paranoia.coach/). Since 2026-12-16 its old address, [paranoia.ottoapp.dev](https://paranoia.ottoapp.dev/), only sends people there, and this repository is what serves it.
 
-There is no site in here. The pages come from `paranoia/` in [juicypasta.github.io](https://github.com/JuicyPasta/juicypasta.github.io), and `mirror.py` copies them to the root of paranoia.ottoapp.dev every hour, or when asked:
+There is no site in here. Its three pages, each a redirect with no canonical link (the mirror accepts only this host's own address in one), come from `paranoia/` in [juicypasta.github.io](https://github.com/JuicyPasta/juicypasta.github.io), and `mirror.py` copies them to the root of paranoia.ottoapp.dev every hour, or when asked:
 
 ```sh
 gh workflow run mirror.yml -R JuicyPasta/paranoia-site
@@ -15,4 +15,4 @@ python mirror.py ../juicypasta.github.io out    # the site, as it would be publi
 python -m pytest -q test_mirror.py
 ```
 
-The releases are the app itself. `latest.yml` and its signature are how installed copies find an update; they check the signature and the file's hash before they run anything. The app's code isn't public.
+The releases are the app itself. `latest.yml` (Windows), `latest-mac.yml` (Mac) and their signatures are how installed copies find an update; they check the signature and the file's hash before they run anything. `downloads.yml` tries both installers on a clean Windows and a clean Mac every Monday. The app's code isn't public.
