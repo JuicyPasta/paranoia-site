@@ -15,4 +15,4 @@ python mirror.py ../juicypasta.github.io out    # the site, as it would be publi
 python -m pytest -q test_mirror.py
 ```
 
-The releases are the app itself. `latest.yml` (Windows), `latest-mac.yml` (Mac) and their signatures are how installed copies find an update; they check the signature and the file's hash before they run anything. `downloads.yml` tries both installers on a clean Windows and a clean Mac every Monday. The app's code isn't public.
+The releases are the app itself. `latest.yml` (Windows), `latest-mac.yml` (Mac) and their signatures are how installed copies find an update; they check the signature and the file's hash before they run anything. `downloads.yml` tries both installers on a clean Windows and a clean Mac every Monday. It also leaves the version before the newest alone on a clean Windows, until that has put the newest in by itself. The app's code isn't public.

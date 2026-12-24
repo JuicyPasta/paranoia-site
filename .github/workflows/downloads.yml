@@ -3,6 +3,7 @@ name: downloads
 # The files people get from https://paranoia.coach, tried on computers that have never seen them: a clean Windows and
 # a clean Mac. Each takes the file the way the website's button does, holds it against its list here, installs it, and
 # asks the app to check itself: it starts in a folder of its own, shows nothing, sends nothing, and quits.
+# And the version before the newest, left alone on a clean Windows, has to put the newest in by itself.
 # (curl goes under its own name, which the website doesn't count as a person downloading.)
 #
 # After every release (gh workflow run downloads.yml -R JuicyPasta/paranoia-site), and every Monday, since a download
@@ -97,6 +98,65 @@ jobs:
               sys.exit(f"It runs as {said['version']}, not {sys.argv[2]}.")
           print(f"Paranoia {said['version']} is installed and works.")
           PY
+
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install the version before the newest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $all = gh release list -R $env:GITHUB_REPOSITORY --exclude-pre-releases --exclude-drafts --limit 30 --json tagName,isLatest | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw "The releases can't be read (gh $LASTEXITCODE)." }
+          $new = [version]($all | Where-Object isLatest).tagName.TrimStart("v")
+          $old = $all | ForEach-Object { [version]$_.tagName.TrimStart("v") } | Where-Object { $_ -lt $new } | Sort-Object -Descending | Select-Object -First 1
+          if (-not $old) { throw "There is no version before $new." }
+          gh release download "v$old" -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup-$old.exe"
+          if ($LASTEXITCODE) { throw "The installer of $old can't be fetched (gh $LASTEXITCODE)." }
+          $p = Start-Process ".\Paranoia-Setup-$old.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer of $old ended with $($p.ExitCode)." }
+          "OLD=$old" >> $env:GITHUB_ENV
+          "NEW=$new" >> $env:GITHUB_ENV
+          "Paranoia $old is installed. The newest is $new."
+      - name: It puts the newest in by itself
+        shell: pwsh
+        run: |
+          $data = "$env:APPDATA\Paranoia"
+          $exe = "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe"
+          # A new version may go to a share of computers first. This one is in the first hundredth of them, so it works
+          # from the first step on. Nothing it does is sent anywhere.
+          do {
+            $id = [guid]::NewGuid().ToString()
+            $h = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("${id}:$env:NEW"))
+            $place = [BitConverter]::ToUInt32([byte[]]($h[3], $h[2], $h[1], $h[0]), 0) / [math]::Pow(2, 32) * 100
+          } while ($place -ge 1)
+          New-Item -ItemType Directory -Force $data | Out-Null
+          @{ installId = $id; diagnostics = "off" } | ConvertTo-Json | Set-Content "$data\config.json"
+          Start-Process $exe -ArgumentList "--hidden"
+          $s = $null
+          $was = ""
+          $until = (Get-Date).AddMinutes(12)
+          while ((Get-Date) -lt $until) {
+            Start-Sleep 3
+            try { $s = Get-Content "$data\status.json" -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
+            $now = "$($s.version): $($s.update.text)"
+            if ($now -ne $was) { "{0:HH:mm:ss}  {1}" -f (Get-Date), $now; $was = $now }
+            if ($s.version -eq $env:NEW) { break }
+          }
+          "--- what the app wrote down about it"
+          Get-Content "$data\*.log", "$data\logs\*.log" -ErrorAction SilentlyContinue | Select-String "update|installing|start:" | Select-Object -Last 40 | ForEach-Object Line
+          "---"
+          if (-not $s) { throw "Paranoia $env:OLD never started." }
+          if ($s.version -ne $env:NEW) { throw "It is still $($s.version) after 12 minutes: $($s.update.text)" }
+          if ($s.installId -ne $id) { throw "It came back without its settings." }
+          if (Test-Path "$data\updates\failed.json") { throw "An install failed on the way: $(Get-Content "$data\updates\failed.json" -Raw)" }
+          Start-Sleep 20
+          $on = Get-Process -Id $s.pid -ErrorAction SilentlyContinue
+          if (-not $on) { throw "Paranoia $env:NEW started and ended again." }
+          if ($on.Path -ne $exe) { throw "It runs from $($on.Path)." }
+          "Paranoia $env:OLD became $env:NEW by itself and is running."
 
   # GitHub turns a schedule off after 60 days without a commit; enabling the workflow again resets that
   keep:
