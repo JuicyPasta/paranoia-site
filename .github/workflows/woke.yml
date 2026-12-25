@@ -1,36 +1,47 @@
-# One run, on its own branch: what a running program built with this Electron hears when Windows starts another copy of it.
-name: What the first copy hears
+# One run, on its own branch: with which command does Windows start Paranoia a second time, just after a login?
+name: How Windows starts it again
 on:
   push:
     branches: [woke-up]
 permissions:
   contents: read
 jobs:
-  hears:
+  again:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
-      - shell: pwsh
+      - name: Install it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory t | Out-Null; Set-Location t
-          npm init -y | Out-Null
-          npm install electron@45.7.0 --no-audit --no-fund --loglevel=error
-          node node_modules/electron/install.js
-          Set-Content main.js @'
-          const { app } = require("electron");
-          const fs = require("node:fs");
-          const path = require("node:path");
-          if (!app.requestSingleInstanceLock()) app.exit(0);
-          else {
-            app.on("second-instance", (_e, argv) => fs.appendFileSync(path.join(__dirname, "heard.txt"), JSON.stringify(argv.slice(1)) + "\n"));
-            app.whenReady().then(() => fs.writeFileSync(path.join(__dirname, "ready"), ""));
-            setTimeout(() => app.quit(), 40000);
+          # Windows writes down every program it starts, with its command line
+          auditpol /set /subcategory:"{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable | Out-Null
+          $k = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit"
+          if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+          New-ItemProperty -Path $k -Name ProcessCreationIncludeCmdLine_Enabled -Value 1 -PropertyType DWord -Force | Out-Null
+          gh release download -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup.exe"
+          if ($LASTEXITCODE) { throw "The installer can't be fetched (gh $LASTEXITCODE)." }
+          $p = Start-Process ".\Paranoia-Setup.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer ended with $($p.ExitCode)." }
+      - name: Start it hidden and read what Windows wrote down
+        shell: pwsh
+        run: |
+          $data = "$env:APPDATA\Paranoia"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          @{ diagnostics = "off"; updates = @{ auto = $false; feedUrl = $null; channel = "stable" } } | ConvertTo-Json | Set-Content "$data\config.json"
+          $t0 = Get-Date
+          Start-Process "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe" -ArgumentList "--hidden"
+          Start-Sleep -Seconds 35
+          foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = "Security"; Id = 4688; StartTime = $t0.AddSeconds(-1) } -ErrorAction SilentlyContinue | Sort-Object TimeCreated) {
+            $d = @{}; foreach ($x in ([xml]$e.ToXml()).Event.EventData.Data) { $d[$x.Name] = $x."#text" }
+            if ($d.NewProcessName -notmatch "\\Paranoia\.exe$" -or $d.CommandLine -match "--type=") { continue }
+            "FACT {0:n1} s: {1} started: {2}" -f ($e.TimeCreated - $t0).TotalSeconds, (Split-Path $d.ParentProcessName -Leaf), $d.CommandLine
           }
-          '@
-          $exe = "$PWD\node_modules\electron\dist\electron.exe"
-          Start-Process $exe -ArgumentList "main.js", "--hidden"
-          foreach ($i in 1..60) { if (Test-Path ready) { break }; Start-Sleep -Milliseconds 500 }
-          foreach ($more in @("--hidden"), @("--updated"), @()) { Start-Process $exe -ArgumentList (@("main.js") + $more) -Wait; Start-Sleep 1 }
-          Get-Content heard.txt | ForEach-Object { "HEARD $_" }
-          $h = @(Get-Content heard.txt)
-          if ($h.Count -ne 3 -or $h[0] -notmatch '"--hidden"' -or $h[1] -notmatch '"--updated"' -or $h[2] -match '"--(hidden|updated)"') { throw "Not as expected." }
+          foreach ($v in (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").PSObject.Properties) { if ("$($v.Value)" -match "aranoia") { "FACT start list: $($v.Name) = $($v.Value)" } }
+          $w = Get-Process Paranoia -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+          "FACT window open: $([bool]$w)"
