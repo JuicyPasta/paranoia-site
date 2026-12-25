@@ -3,7 +3,7 @@ name: downloads
 # The files people get from https://paranoia.coach, tried on computers that have never seen them: a clean Windows and
 # a clean Mac. Each takes the file the way the website's button does, holds it against its list here, installs it, and
 # asks the app to check itself: it starts in a folder of its own, shows nothing, sends nothing, and quits.
-# And the version before the newest, left alone on a clean Windows, has to put the newest in by itself.
+# And the version before the newest, left alone on a clean Windows and on a clean Mac, has to put the newest in by itself.
 # (curl goes under its own name, which the website doesn't count as a person downloading.)
 #
 # After every release (gh workflow run downloads.yml -R JuicyPasta/paranoia-site), and every Monday, since a download
@@ -157,6 +157,87 @@ jobs:
           if (-not $on) { throw "Paranoia $env:NEW started and ended again." }
           if ($on.Path -ne $exe) { throw "It runs from $($on.Path)." }
           "Paranoia $env:OLD became $env:NEW by itself and is running."
+
+  update-mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Install the version before the newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The Mac's own list says what is newest: a release can be for Windows alone and carry the last Mac version along.
+          new="$(curl -fsSL --retry 3 "$LISTS/latest-mac.yml" | sed -n 's/^version: //p')"
+          [ -n "$new" ] || { echo "::error::The list of the newest Mac version isn't there."; exit 1; }
+          old="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-pre-releases --exclude-drafts --limit 30 --json tagName --jq '.[].tagName' | python3 -c '
+          import sys
+          key = lambda v: tuple(int(n) for n in v.split("."))
+          older = [v for v in (t.strip().lstrip("v") for t in sys.stdin) if key(v) < key(sys.argv[1])]
+          print(max(older, key=key) if older else "")' "$new")"
+          [ -n "$old" ] || { echo "::error::There is no version before $new."; exit 1; }
+          gh release download "v$old" -R "$GITHUB_REPOSITORY" -p "Paranoia-$old-arm64.dmg"
+          volume="$(hdiutil attach -nobrowse -readonly "Paranoia-$old-arm64.dmg" | sed -n 's|.*\(/Volumes/.*\)|\1|p' | tail -1)"
+          ditto "$volume/Paranoia.app" /Applications/Paranoia.app
+          hdiutil detach -quiet "$volume"
+          echo "OLD=$old" >> "$GITHUB_ENV"
+          echo "NEW=$new" >> "$GITHUB_ENV"
+          echo "Paranoia $old is installed. The newest is $new."
+      - name: It puts the newest in by itself
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, json, os, plistlib, re, subprocess, sys, time, uuid
+          old, new = os.environ["OLD"], os.environ["NEW"]
+          app = "/Applications/Paranoia.app"
+          data = os.path.expanduser("~/Library/Application Support/Paranoia")
+          # as on Windows: among the first hundredth of computers a new version goes to, and nothing it does is sent anywhere
+          while True:
+              me = str(uuid.uuid4())
+              if int.from_bytes(hashlib.sha256(f"{me}:{new}".encode()).digest()[:4], "big") / 2**32 * 100 < 1:
+                  break
+          os.makedirs(data, exist_ok=True)
+          with open(f"{data}/config.json", "w") as f:
+              json.dump({"installId": me, "diagnostics": "off"}, f)
+          subprocess.run(["open", "-g", "-a", app, "--args", "--hidden"], check=True)
+
+          def runs(pid):
+              return subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+          s, was, until = None, "", time.time() + 12 * 60
+          while time.time() < until:
+              time.sleep(3)
+              try:
+                  s = json.load(open(f"{data}/status.json"))
+              except (FileNotFoundError, ValueError):
+                  continue
+              now = f"{s['version']}: {(s.get('update') or {}).get('text')}"
+              if now != was:
+                  print(time.strftime("%H:%M:%S"), now, flush=True)
+                  was = now
+              if s["version"] == new:
+                  break
+          print("--- what the app wrote down about it")
+          said = []
+          for f in glob.glob(f"{data}/*.log") + glob.glob(f"{data}/logs/*.log"):
+              said += [x.rstrip() for x in open(f, errors="replace") if re.search("update|installing|start:", x)]
+          print("\n".join(said[-40:]))
+          print("---", flush=True)
+          if s is None:
+              sys.exit(f"Paranoia {old} never started.")
+          if s["version"] != new:
+              sys.exit(f"It is still {s['version']} after 12 minutes: {(s.get('update') or {}).get('text')}")
+          if s.get("installId") != me:
+              sys.exit("It came back without its settings.")
+          if os.path.exists(f"{data}/updates/failed.json"):
+              sys.exit("An install failed on the way: " + open(f"{data}/updates/failed.json").read())
+          time.sleep(20)
+          if runs(s["pid"]) != f"{app}/Contents/MacOS/Paranoia":
+              sys.exit(f"Paranoia {new} started and ended again, or runs from elsewhere: {runs(s['pid']) or 'gone'}")
+          on_disk = plistlib.load(open(f"{app}/Contents/Info.plist", "rb"))["CFBundleShortVersionString"]
+          if on_disk != new:
+              sys.exit(f"The app in Applications is {on_disk}.")
+          subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+          print(f"Paranoia {old} became {new} by itself and is running.")
+          PY
 
   # GitHub turns a schedule off after 60 days without a commit; enabling the workflow again resets that
   keep:
