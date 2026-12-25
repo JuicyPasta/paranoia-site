@@ -1,57 +1,36 @@
-# One run, on its own branch: started hidden on sixteen fresh machines, does Paranoia's window open, and who opened it?
-name: What opens the window
+# One run, on its own branch: what a running program built with this Electron hears when Windows starts another copy of it.
+name: What the first copy hears
 on:
   push:
     branches: [woke-up]
 permissions:
   contents: read
 jobs:
-  hidden:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  hears:
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
-      - name: Install it
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - shell: pwsh
         run: |
-          gh release download -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup.exe"
-          if ($LASTEXITCODE) { throw "The installer can't be fetched (gh $LASTEXITCODE)." }
-          $p = Start-Process ".\Paranoia-Setup.exe" -ArgumentList "/S" -Wait -PassThru
-          if ($p.ExitCode) { throw "The installer ended with $($p.ExitCode)." }
-      - name: Start it hidden and watch
-        shell: pwsh
-        run: |
-          $data = "$env:APPDATA\Paranoia"
-          $exe = "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe"
-          New-Item -ItemType Directory -Force $data | Out-Null
-          @{ diagnostics = "off"; updates = @{ auto = $false; feedUrl = $null; channel = "stable" } } | ConvertTo-Json | Set-Content "$data\config.json"
-          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-          $shell = Get-Process explorer -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -First 1
-          "FACT up {0:n0} s, desktop for {1:n0} s" -f ((Get-Date) - $boot).TotalSeconds, $(if ($shell) { ((Get-Date) - $shell.StartTime).TotalSeconds } else { -1 })
-          Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName = 'Paranoia.exe'" -SourceIdentifier started | Out-Null
-          $t0 = Get-Date
-          Start-Process $exe -ArgumentList "--hidden"
-          $seen = $false
-          while (((Get-Date) - $t0).TotalSeconds -lt 75) {
-            Start-Sleep -Milliseconds 300
-            foreach ($e in @(Get-Event -SourceIdentifier started -ErrorAction SilentlyContinue)) {
-              $n = $e.SourceEventArgs.NewEvent
-              Remove-Event -EventIdentifier $e.EventIdentifier
-              $c = Get-CimInstance Win32_Process -Filter "ProcessId = $($n.ProcessID)" -ErrorAction SilentlyContinue
-              if ($c -and $c.CommandLine -match "--type=") { continue }
-              $by = Get-Process -Id $n.ParentProcessID -ErrorAction SilentlyContinue
-              if (-not $c -and $by.ProcessName -eq "Paranoia") { continue }
-              "FACT {0:n1} s: started by {1}: {2}" -f ($e.TimeGenerated - $t0).TotalSeconds, $by.ProcessName, $(if ($c) { $c.CommandLine } else { "(gone already)" })
-            }
-            if (-not $seen) {
-              $w = Get-Process Paranoia -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-              if ($w) { $seen = $true; "FACT {0:n1} s: ITS WINDOW IS OPEN" -f ((Get-Date) - $t0).TotalSeconds }
-            }
+          New-Item -ItemType Directory t | Out-Null; Set-Location t
+          npm init -y | Out-Null
+          npm install electron@45.7.0 --no-audit --no-fund --loglevel=error
+          node node_modules/electron/install.js
+          Set-Content main.js @'
+          const { app } = require("electron");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          if (!app.requestSingleInstanceLock()) app.exit(0);
+          else {
+            app.on("second-instance", (_e, argv) => fs.appendFileSync(path.join(__dirname, "heard.txt"), JSON.stringify(argv.slice(1)) + "\n"));
+            app.whenReady().then(() => fs.writeFileSync(path.join(__dirname, "ready"), ""));
+            setTimeout(() => app.quit(), 40000);
           }
-          "FACT in the start list: $((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').PSObject.Properties | Where-Object Name -match 'aranoia' | ForEach-Object Value)"
-          "FACT the window opened: $seen"
+          '@
+          $exe = "$PWD\node_modules\electron\dist\electron.exe"
+          Start-Process $exe -ArgumentList "main.js", "--hidden"
+          foreach ($i in 1..60) { if (Test-Path ready) { break }; Start-Sleep -Milliseconds 500 }
+          foreach ($more in @("--hidden"), @("--updated"), @()) { Start-Process $exe -ArgumentList (@("main.js") + $more) -Wait; Start-Sleep 1 }
+          Get-Content heard.txt | ForEach-Object { "HEARD $_" }
+          $h = @(Get-Content heard.txt)
+          if ($h.Count -ne 3 -or $h[0] -notmatch '"--hidden"' -or $h[1] -notmatch '"--updated"' -or $h[2] -match '"--(hidden|updated)"') { throw "Not as expected." }
