@@ -1,107 +1,57 @@
-# One run, on its own branch: Windows says the computer woke up, and Paranoia looks for an update.
-name: Looks after waking up
+# One run, on its own branch: started hidden on sixteen fresh machines, does Paranoia's window open, and who opened it?
+name: What opens the window
 on:
   push:
     branches: [woke-up]
 permissions:
   contents: read
 jobs:
-  woke:
+  hidden:
     strategy:
       fail-fast: false
       matrix:
-        version: [v0.11.1, v0.11.2]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     runs-on: windows-latest
-    timeout-minutes: 10
-    env:
-      VERSION: ${{ matrix.version }}
+    timeout-minutes: 8
     steps:
       - name: Install it
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $which = @(); if ($env:VERSION) { $which = @($env:VERSION) }
-          gh release download @which -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup.exe"
+          gh release download -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup.exe"
           if ($LASTEXITCODE) { throw "The installer can't be fetched (gh $LASTEXITCODE)." }
           $p = Start-Process ".\Paranoia-Setup.exe" -ArgumentList "/S" -Wait -PassThru
           if ($p.ExitCode) { throw "The installer ended with $($p.ExitCode)." }
-          "Installed."
-      - name: Wake it up
+      - name: Start it hidden and watch
         shell: pwsh
         run: |
           $data = "$env:APPDATA\Paranoia"
           $exe = "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe"
           New-Item -ItemType Directory -Force $data | Out-Null
-          # Every look for an update asks this address too. It has nothing to give, and its list of who asked is the count:
-          # the app's own log writes a look down once and only counts the same one again within ten minutes.
-          $empty = Join-Path $env:RUNNER_TEMP "empty"
-          $asked = Join-Path $env:RUNNER_TEMP "asked.txt"
-          New-Item -ItemType Directory -Force $empty | Out-Null
-          Start-Process python -ArgumentList "-u", "-m", "http.server", "8791", "--bind", "127.0.0.1", "--directory", $empty -RedirectStandardError $asked -RedirectStandardOutput "$asked.out" -WindowStyle Hidden
-          # nothing the app does is sent anywhere
-          @{ diagnostics = "off"; updates = @{ auto = $true; feedUrl = "http://127.0.0.1:8791"; channel = "stable" } } | ConvertTo-Json | Set-Content "$data\config.json"
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Collections.Generic;
-          using System.Runtime.InteropServices;
-          using System.Text;
-          public static class Win {
-            delegate bool Each(IntPtr h, IntPtr l);
-            [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-            [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
-            // the window every program built like this one keeps for what Windows says about power
-            public static List<IntPtr> Power(uint pid) {
-              var found = new List<IntPtr>();
-              EnumWindows((h, l) => {
-                uint p; GetWindowThreadProcessId(h, out p);
-                var s = new StringBuilder(200); GetClassName(h, s, 200);
-                if (p == pid && s.ToString() == "Base_PowerMessageWindow") found.Add(h);
-                return true;
-              }, IntPtr.Zero);
-              return found;
+          @{ diagnostics = "off"; updates = @{ auto = $false; feedUrl = $null; channel = "stable" } } | ConvertTo-Json | Set-Content "$data\config.json"
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          $shell = Get-Process explorer -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -First 1
+          "FACT up {0:n0} s, desktop for {1:n0} s" -f ((Get-Date) - $boot).TotalSeconds, $(if ($shell) { ((Get-Date) - $shell.StartTime).TotalSeconds } else { -1 })
+          Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName = 'Paranoia.exe'" -SourceIdentifier started | Out-Null
+          $t0 = Get-Date
+          Start-Process $exe -ArgumentList "--hidden"
+          $seen = $false
+          while (((Get-Date) - $t0).TotalSeconds -lt 75) {
+            Start-Sleep -Milliseconds 300
+            foreach ($e in @(Get-Event -SourceIdentifier started -ErrorAction SilentlyContinue)) {
+              $n = $e.SourceEventArgs.NewEvent
+              Remove-Event -EventIdentifier $e.EventIdentifier
+              $c = Get-CimInstance Win32_Process -Filter "ProcessId = $($n.ProcessID)" -ErrorAction SilentlyContinue
+              if ($c -and $c.CommandLine -match "--type=") { continue }
+              $by = Get-Process -Id $n.ParentProcessID -ErrorAction SilentlyContinue
+              if (-not $c -and $by.ProcessName -eq "Paranoia") { continue }
+              "FACT {0:n1} s: started by {1}: {2}" -f ($e.TimeGenerated - $t0).TotalSeconds, $by.ProcessName, $(if ($c) { $c.CommandLine } else { "(gone already)" })
             }
-            public static bool Say(IntPtr h, int what) {
-              IntPtr r; return SendMessageTimeout(h, 0x0218, (IntPtr)what, IntPtr.Zero, 2, 5000, out r) != IntPtr.Zero;
+            if (-not $seen) {
+              $w = Get-Process Paranoia -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+              if ($w) { $seen = $true; "FACT {0:n1} s: ITS WINDOW IS OPEN" -f ((Get-Date) - $t0).TotalSeconds }
             }
           }
-          '@
-          function Looks { @(Get-Content $asked -ErrorAction SilentlyContinue | Where-Object { $_ -match '"GET /latest\.yml ' }).Count }
-          Start-Process $exe
-          $main = 0
-          foreach ($i in 1..60) {
-            Start-Sleep 1
-            try { $s = Get-Content "$data\status.json" -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
-            if (Get-Process -Id $s.pid -ErrorAction SilentlyContinue) { $main = $s.pid; break }
-          }
-          if (-not $main) { throw "It didn't start." }
-          foreach ($i in 1..30) { if (Looks) { break }; Start-Sleep 1 }
-          Start-Sleep 5
-          $first = Looks
-          "Paranoia $($s.version) runs, and has looked $first time(s) since it started."
-          if ($first -lt 1) { throw "It didn't look at its start." }
-          $w = [Win]::Power($main)
-          if ($w.Count -lt 1) { throw "It keeps no window for what Windows says about power." }
-          foreach ($h in $w) { "asleep: $([Win]::Say($h, 4)), awake: $([Win]::Say($h, 18))" }
-          Start-Sleep 5
-          $soon = Looks
-          Start-Sleep 25
-          $then = Looks
-          "5 seconds after waking up: $soon. 30 seconds after: $then."
-          foreach ($h in $w) { "asleep: $([Win]::Say($h, 4)), awake: $([Win]::Say($h, 18))" }
-          Start-Sleep 25
-          $again = Looks
-          "Woken up again a moment later: $again."
-          Get-Process Paranoia -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Get-Content $asked | Where-Object { $_ -match "GET" }
-          if ($env:VERSION -eq "v0.11.1") {
-            if ($again -ne $first) { throw "0.11.1 looked too, so this can't tell them apart." }
-            "0.11.1 doesn't look after waking up, as it was."
-            exit 0
-          }
-          if ($soon -ne $first) { throw "It looked before the network had a moment." }
-          if ($then -ne $first + 1) { throw "It didn't look once after waking up." }
-          if ($again -ne $then) { throw "It looked again within 10 minutes." }
-          "It looks once, a moment after waking up."
+          "FACT in the start list: $((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').PSObject.Properties | Where-Object Name -match 'aranoia' | ForEach-Object Value)"
+          "FACT the window opened: $seen"
