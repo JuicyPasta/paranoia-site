@@ -1,0 +1,88 @@
+# One run, on its own branch: Windows says the computer woke up, and Paranoia looks for an update.
+name: Looks after waking up
+on:
+  push:
+    branches: [woke-up]
+permissions:
+  contents: read
+jobs:
+  woke:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install the newest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R $env:GITHUB_REPOSITORY -p "Paranoia-Setup.exe"
+          if ($LASTEXITCODE) { throw "The installer can't be fetched (gh $LASTEXITCODE)." }
+          $p = Start-Process ".\Paranoia-Setup.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode) { throw "The installer ended with $($p.ExitCode)." }
+          "Installed."
+      - name: Wake it up
+        shell: pwsh
+        run: |
+          $data = "$env:APPDATA\Paranoia"
+          $exe = "$env:LOCALAPPDATA\Programs\paranoia\Paranoia.exe"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          # nothing it does is sent anywhere; its events stay in its own file
+          @{ diagnostics = "off" } | ConvertTo-Json | Set-Content "$data\config.json"
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Win {
+            delegate bool Each(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
+            // the window every program built like this one keeps for what Windows says about power
+            public static List<IntPtr> Power(uint pid) {
+              var found = new List<IntPtr>();
+              EnumWindows((h, l) => {
+                uint p; GetWindowThreadProcessId(h, out p);
+                var s = new StringBuilder(200); GetClassName(h, s, 200);
+                if (p == pid && s.ToString() == "Base_PowerMessageWindow") found.Add(h);
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+            public static bool Say(IntPtr h, int what) {
+              IntPtr r; return SendMessageTimeout(h, 0x0218, (IntPtr)what, IntPtr.Zero, 2, 5000, out r) != IntPtr.Zero;
+            }
+          }
+          '@
+          function Looks { @(Get-Content "$data\diag\events.ndjson" -ErrorAction SilentlyContinue | Where-Object { $_ -match '"update\.check"' }).Count }
+          Start-Process $exe
+          $main = 0
+          foreach ($i in 1..60) {
+            Start-Sleep 1
+            try { $s = Get-Content "$data\status.json" -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
+            if (Get-Process -Id $s.pid -ErrorAction SilentlyContinue) { $main = $s.pid; break }
+          }
+          if (-not $main) { throw "It didn't start." }
+          foreach ($i in 1..30) { if (Looks) { break }; Start-Sleep 1 }
+          Start-Sleep 5
+          $first = Looks
+          "Paranoia $($s.version) runs, and has looked $first time(s) since it started."
+          if ($first -lt 1) { throw "It didn't look at its start." }
+          $w = [Win]::Power($main)
+          if ($w.Count -lt 1) { throw "It keeps no window for what Windows says about power." }
+          foreach ($h in $w) { "asleep: $([Win]::Say($h, 4)), awake: $([Win]::Say($h, 18))" }
+          Start-Sleep 5
+          $soon = Looks
+          Start-Sleep 25
+          $then = Looks
+          "5 seconds after waking up: $soon. 30 seconds after: $then."
+          foreach ($h in $w) { "asleep: $([Win]::Say($h, 4)), awake: $([Win]::Say($h, 18))" }
+          Start-Sleep 25
+          $again = Looks
+          "Woken up again a moment later: $again."
+          Get-Process Paranoia -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if ($soon -ne $first) { throw "It looked before the network had a moment." }
+          if ($then -ne $first + 1) { throw "It didn't look once after waking up." }
+          if ($again -ne $then) { throw "It looked again within 10 minutes." }
+          "It looks once, a moment after waking up."
